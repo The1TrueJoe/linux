@@ -25703,6 +25703,7 @@ M:	Joseph Telaak <joseph@telaak.dev>
 L:	linux-clk@vger.kernel.org
 S:	Maintained
 F:	Documentation/devicetree/bindings/clock/siflower,sf19a2890-clk.yaml
+F:	drivers/clk/siflower/
 F:	include/dt-bindings/clock/siflower,sf19a2890-clk.h
 
 SIFLOWER SF19A2890 SOC SUPPORT

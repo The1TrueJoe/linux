@@ -1473,9 +1473,9 @@ static int e1000_run_loopback_test(struct e1000_adapter *adapter)
 
 static int e1000_loopback_test(struct e1000_adapter *adapter, u64 *data)
 {
-	/* Currently phylink is only used when there is a fixed link. As
-	 * such, the MAC has no PHY of its own to loop back through, so the
-	 * test is skipped and reported as passed.
+	/* phylink owns the link: a fixed link has no PHY to loop back
+	 * through, and this test would drive a PHY behind phylink's back,
+	 * so it is skipped and reported as passed.
 	 */
 	if (adapter->phylink) {
 		*data = 0;

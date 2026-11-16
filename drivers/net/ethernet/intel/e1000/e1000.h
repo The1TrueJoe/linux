@@ -42,6 +42,7 @@
 #include <linux/mii.h>
 #include <linux/ethtool.h>
 #include <linux/if_vlan.h>
+#include <linux/phylink.h>
 
 #define BAR_0		0
 #define BAR_1		1
@@ -272,6 +273,10 @@ struct e1000_adapter {
 
 	/* structs defined in e1000_hw.h */
 	struct e1000_hw hw;
+	struct phylink *phylink;
+	struct phylink_config phylink_config;
+	/* CTRL read-modify-writes: phylink's link-up vs. VLAN changes */
+	struct mutex ctrl_lock;
 	struct e1000_hw_stats stats;
 	struct e1000_phy_info phy_info;
 	struct e1000_phy_stats phy_stats;
@@ -300,6 +305,14 @@ struct e1000_adapter {
 	struct delayed_work fifo_stall_task;
 	struct delayed_work phy_info_task;
 };
+
+/* phylink manages the link, so e1000's own PHY code stays off the PHY */
+static inline bool e1000_uses_phylink(struct e1000_hw *hw)
+{
+	struct e1000_adapter *adapter = hw->back;
+
+	return adapter->phylink;
+}
 
 enum e1000_state_t {
 	__E1000_TESTING,

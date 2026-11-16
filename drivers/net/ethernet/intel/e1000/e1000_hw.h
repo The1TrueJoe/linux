@@ -271,6 +271,8 @@ void e1000_set_media_type(struct e1000_hw *hw);
 
 /* Link Configuration */
 s32 e1000_setup_link(struct e1000_hw *hw);
+void e1000_setup_mac_link(struct e1000_hw *hw);
+void e1000_set_fc_watermarks(struct e1000_hw *hw);
 s32 e1000_phy_setup_autoneg(struct e1000_hw *hw);
 void e1000_config_collision_dist(struct e1000_hw *hw);
 s32 e1000_check_for_link(struct e1000_hw *hw);
@@ -1388,6 +1390,8 @@ struct e1000_hw {
 	e1000_dsp_config dsp_config_state;
 	bool get_link_status;
 	bool serdes_has_link;
+	int phylink_speed;	/* last link phylink reported */
+	int phylink_duplex;
 	bool tbi_compatibility_en;
 	bool tbi_compatibility_on;
 	bool laa_is_present;

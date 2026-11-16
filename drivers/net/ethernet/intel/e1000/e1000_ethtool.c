@@ -90,6 +90,9 @@ static int e1000_get_link_ksettings(struct net_device *netdev,
 	struct e1000_hw *hw = &adapter->hw;
 	u32 supported, advertising;
 
+	if (adapter->phylink)
+		return phylink_ethtool_ksettings_get(adapter->phylink, cmd);
+
 	if (hw->media_type == e1000_media_type_copper) {
 		supported = (SUPPORTED_10baseT_Half |
 			     SUPPORTED_10baseT_Full |
@@ -170,6 +173,9 @@ static int e1000_set_link_ksettings(struct net_device *netdev,
 	struct e1000_adapter *adapter = netdev_priv(netdev);
 	struct e1000_hw *hw = &adapter->hw;
 	u32 advertising;
+
+	if (adapter->phylink)
+		return phylink_ethtool_ksettings_set(adapter->phylink, cmd);
 
 	ethtool_convert_link_mode_to_legacy_u32(&advertising,
 						cmd->link_modes.advertising);
@@ -253,6 +259,11 @@ static void e1000_get_pauseparam(struct net_device *netdev,
 	struct e1000_adapter *adapter = netdev_priv(netdev);
 	struct e1000_hw *hw = &adapter->hw;
 
+	if (adapter->phylink) {
+		phylink_ethtool_get_pauseparam(adapter->phylink, pause);
+		return;
+	}
+
 	pause->autoneg =
 		(adapter->fc_autoneg ? AUTONEG_ENABLE : AUTONEG_DISABLE);
 
@@ -272,6 +283,9 @@ static int e1000_set_pauseparam(struct net_device *netdev,
 	struct e1000_adapter *adapter = netdev_priv(netdev);
 	struct e1000_hw *hw = &adapter->hw;
 	int retval = 0;
+
+	if (adapter->phylink)
+		return phylink_ethtool_set_pauseparam(adapter->phylink, pause);
 
 	adapter->fc_autoneg = pause->autoneg;
 
@@ -352,6 +366,9 @@ static void e1000_get_regs(struct net_device *netdev, struct ethtool_regs *regs,
 	regs_buff[11] = er32(TIDV);
 
 	regs_buff[12] = hw->phy_type;  /* PHY type (IGP=1, M88=0) */
+	if (adapter->phylink)	/* phylink owns the PHY: leave its words zero */
+		goto no_phy;
+
 	if (hw->phy_type == e1000_phy_igp) {
 		e1000_write_phy_reg(hw, IGP01E1000_PHY_PAGE_SELECT,
 				    IGP01E1000_PHY_AGC_A);
@@ -406,6 +423,7 @@ static void e1000_get_regs(struct net_device *netdev, struct ethtool_regs *regs,
 	e1000_read_phy_reg(hw, PHY_1000T_STATUS, &phy_data);
 	regs_buff[24] = (u32)phy_data;  /* phy local receiver status */
 	regs_buff[25] = regs_buff[24];  /* phy remote receiver status */
+no_phy:
 	if (hw->mac_type >= e1000_82540 &&
 	    hw->media_type == e1000_media_type_copper) {
 		regs_buff[26] = er32(MANC);
@@ -1455,6 +1473,15 @@ static int e1000_run_loopback_test(struct e1000_adapter *adapter)
 
 static int e1000_loopback_test(struct e1000_adapter *adapter, u64 *data)
 {
+	/* Currently phylink is only used when there is a fixed link. As
+	 * such, the MAC has no PHY of its own to loop back through, so the
+	 * test is skipped and reported as passed.
+	 */
+	if (adapter->phylink) {
+		*data = 0;
+		return 0;
+	}
+
 	*data = e1000_setup_desc_rings(adapter);
 	if (*data)
 		goto out;
@@ -1473,6 +1500,13 @@ out:
 static int e1000_link_test(struct e1000_adapter *adapter, u64 *data)
 {
 	struct e1000_hw *hw = &adapter->hw;
+
+	/* phylink owns the link, and with it the carrier */
+	if (adapter->phylink) {
+		*data = !netif_carrier_ok(adapter->netdev);
+		return *data;
+	}
+
 	*data = 0;
 	if (hw->media_type == e1000_media_type_internal_serdes) {
 		int i = 0;
@@ -1804,6 +1838,9 @@ static int e1000_set_coalesce(struct net_device *netdev,
 static int e1000_nway_reset(struct net_device *netdev)
 {
 	struct e1000_adapter *adapter = netdev_priv(netdev);
+
+	if (adapter->phylink)
+		return phylink_ethtool_nway_reset(adapter->phylink);
 
 	if (netif_running(netdev))
 		e1000_reinit_locked(adapter);

@@ -747,8 +747,14 @@ s32 e1000_setup_link(struct e1000_hw *hw)
 	}
 
 	/* Call the necessary subroutine to configure the link. */
-	ret_val = (hw->media_type == e1000_media_type_copper) ?
-	    e1000_setup_copper_link(hw) : e1000_setup_fiber_serdes_link(hw);
+	if (e1000_uses_phylink(hw)) {
+		e1000_setup_mac_link(hw);
+		ret_val = E1000_SUCCESS;
+	} else if (hw->media_type == e1000_media_type_copper) {
+		ret_val = e1000_setup_copper_link(hw);
+	} else {
+		ret_val = e1000_setup_fiber_serdes_link(hw);
+	}
 
 	/* Initialize the flow control address, type, and PAUSE timer
 	 * registers to their default values.  This is done even if flow
@@ -763,6 +769,17 @@ s32 e1000_setup_link(struct e1000_hw *hw)
 
 	ew32(FCTTV, hw->fc_pause_time);
 
+	e1000_set_fc_watermarks(hw);
+
+	return ret_val;
+}
+
+/**
+ * e1000_set_fc_watermarks - set the flow control receive thresholds
+ * @hw: Struct containing variables accessed by shared code
+ */
+void e1000_set_fc_watermarks(struct e1000_hw *hw)
+{
 	/* Set the flow control receive threshold registers.  Normally,
 	 * these registers will be set to a default threshold that may be
 	 * adjusted later by the driver's runtime code.  However, if the
@@ -785,7 +802,6 @@ s32 e1000_setup_link(struct e1000_hw *hw)
 			ew32(FCRTH, hw->fc_high_water);
 		}
 	}
-	return ret_val;
 }
 
 /**
@@ -1405,6 +1421,55 @@ static s32 e1000_copper_link_postconfig(struct e1000_hw *hw)
 	}
 
 	return E1000_SUCCESS;
+}
+
+/**
+ * e1000_setup_mac_link - configure the MAC for the link phylink reported
+ * @hw: Struct containing variables accessed by shared code
+ *
+ * phylink owns the link, so set the speed, duplex and pause it last
+ * reported in the MAC, and set link up. Until it reports a link, leave the
+ * MAC without one.
+ */
+void e1000_setup_mac_link(struct e1000_hw *hw)
+{
+	u32 ctrl, ctrl_aux;
+
+	if (hw->phylink_speed == SPEED_UNKNOWN)
+		return;
+
+	ctrl_aux = er32(CTL_AUX);
+	ctrl_aux &= ~E1000_CTL_AUX_RMII;
+	ew32(CTL_AUX, ctrl_aux);
+
+	ctrl = er32(CTRL);
+	ctrl &= ~(E1000_CTRL_ASDE | E1000_CTRL_SPD_SEL | E1000_CTRL_FD |
+		  E1000_CTRL_RFCE | E1000_CTRL_TFCE);
+	ctrl |= E1000_CTRL_SLU | E1000_CTRL_FRCSPD | E1000_CTRL_FRCDPX;
+
+	switch (hw->phylink_speed) {
+	case SPEED_1000:
+		ctrl |= E1000_CTRL_SPD_1000;
+		break;
+	case SPEED_100:
+		ctrl |= E1000_CTRL_SPD_100;
+		break;
+	default:
+		ctrl |= E1000_CTRL_SPD_10;
+		break;
+	}
+
+	if (hw->phylink_duplex == DUPLEX_FULL)
+		ctrl |= E1000_CTRL_FD;
+	if (hw->fc & E1000_FC_RX_PAUSE)
+		ctrl |= E1000_CTRL_RFCE;
+	if (hw->fc & E1000_FC_TX_PAUSE)
+		ctrl |= E1000_CTRL_TFCE;
+
+	ew32(CTRL, ctrl);
+	E1000_WRITE_FLUSH();
+
+	e1000_config_collision_dist(hw);
 }
 
 /**
@@ -2375,6 +2440,14 @@ s32 e1000_check_for_link(struct e1000_hw *hw)
 	s32 ret_val;
 	u16 phy_data;
 
+	/* phylink owns the link, and with it the carrier */
+	if (e1000_uses_phylink(hw)) {
+		struct e1000_adapter *adapter = hw->back;
+
+		hw->get_link_status = !netif_carrier_ok(adapter->netdev);
+		return E1000_SUCCESS;
+	}
+
 	er32(CTRL);
 	status = er32(STATUS);
 
@@ -2787,6 +2860,12 @@ s32 e1000_read_phy_reg(struct e1000_hw *hw, u32 reg_addr, u16 *phy_data)
 	u32 ret_val;
 	unsigned long flags;
 
+	/* phylink owns the PHY: read as if there were none */
+	if (e1000_uses_phylink(hw)) {
+		*phy_data = 0xffff;
+		return -E1000_ERR_PHY;
+	}
+
 	spin_lock_irqsave(&e1000_phy_lock, flags);
 
 	if ((hw->phy_type == e1000_phy_igp) &&
@@ -2921,8 +3000,15 @@ static s32 e1000_read_phy_reg_ex(struct e1000_hw *hw, u32 reg_addr,
  */
 s32 e1000_write_phy_reg(struct e1000_hw *hw, u32 reg_addr, u16 phy_data)
 {
+	struct e1000_adapter *adapter = hw->back;
 	u32 ret_val;
 	unsigned long flags;
+
+	/* phylink owns the PHY, so nothing here should write it */
+	if (e1000_uses_phylink(hw)) {
+		netdev_warn_once(adapter->netdev, "PHY write refused\n");
+		return -E1000_ERR_PHY;
+	}
 
 	spin_lock_irqsave(&e1000_phy_lock, flags);
 
@@ -3040,6 +3126,9 @@ s32 e1000_phy_hw_reset(struct e1000_hw *hw)
 {
 	u32 ctrl, ctrl_ext;
 	u32 led_ctrl;
+
+	if (e1000_uses_phylink(hw))
+		return E1000_SUCCESS;
 
 	e_dbg("Resetting Phy...\n");
 
@@ -3395,6 +3484,10 @@ s32 e1000_phy_get_info(struct e1000_hw *hw, struct e1000_phy_info *phy_info)
 		e_dbg("PHY info is only valid for copper media\n");
 		return -E1000_ERR_CONFIG;
 	}
+
+	/* phylink owns the PHY */
+	if (e1000_uses_phylink(hw))
+		return -E1000_ERR_CONFIG;
 
 	ret_val = e1000_read_phy_reg(hw, PHY_STATUS, &phy_data);
 	if (ret_val)

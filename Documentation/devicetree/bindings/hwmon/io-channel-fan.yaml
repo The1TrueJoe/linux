@@ -1,0 +1,58 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/hwmon/io-channel-fan.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Fan with its speed set by an analog output channel
+
+maintainers:
+  - Joseph Telaak <joseph@telaak.dev>
+
+description:
+  A fan whose speed is set by an analog output, such as a DAC driving a
+  fan controller input or a digital potentiometer that sets the output
+  voltage of the regulator powering the fan. A larger output value runs
+  the fan faster, and the channel's largest value is full speed. An
+  optional supply turns the fan off.
+
+allOf:
+  - $ref: fan-common.yaml#
+
+properties:
+  compatible:
+    const: io-channel-fan
+
+  io-channels:
+    maxItems: 1
+    description: Output channel that sets the fan speed.
+
+  cooling-levels:
+    description:
+      Fan speed for each thermal cooling state, from 0 to 255, where 255
+      is the channel's full scale. A speed of 0 turns fan-supply off.
+    items:
+      maximum: 255
+
+  fan-supply: true
+
+  "#cooling-cells": true
+
+  label: true
+
+required:
+  - compatible
+  - io-channels
+
+unevaluatedProperties: false
+
+examples:
+  - |
+    fan {
+        compatible = "io-channel-fan";
+        io-channels = <&fan_dpot>;
+        fan-supply = <&fan_ldo>;
+        cooling-levels = <0 64 128 192 255>;
+        #cooling-cells = <2>;
+    };
+...

@@ -101,6 +101,7 @@ Hardware Monitoring Kernel Drivers
    ibmaem
    ibm-cffps
    ibmpowernv
+   iio-fan
    ina209
    ina2xx
    ina233

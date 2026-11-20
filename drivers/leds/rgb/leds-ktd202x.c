@@ -94,6 +94,8 @@ struct ktd202x_led {
 		struct led_classdev_mc mcdev;
 	};
 	u32 index;
+	/* Lit at the last brightness set, under the chip mutex */
+	bool lit;
 };
 
 struct ktd202x {
@@ -154,22 +156,27 @@ static bool ktd202x_chip_in_use(struct ktd202x *chip)
 	int i;
 
 	for (i = 0; i < chip->num_leds; i++) {
-		if (chip->leds[i].cdev.brightness)
+		if (chip->leds[i].lit)
 			return true;
 	}
 
 	return false;
 }
 
-static int ktd202x_brightness_set(struct ktd202x_led *led,
-				  struct mc_subled *subleds,
-				  unsigned int num_channels)
+static int ktd202x_brightness_set(struct ktd202x_led *led, enum led_brightness value,
+				  struct mc_subled *subleds, unsigned int num_channels)
 {
 	bool mode_blink = false;
 	int channel;
 	int state;
 	int ret;
 	int i;
+
+	/*
+	 * The LED core changes cdev->brightness without the chip mutex, so
+	 * tell from the brightness given here whether the LED is lit.
+	 */
+	led->lit = value;
 
 	if (ktd202x_chip_in_use(led->chip)) {
 		ret = ktd202x_chip_enable(led->chip);
@@ -242,7 +249,7 @@ static int ktd202x_brightness_single_set(struct led_classdev *cdev,
 
 	info.brightness = value;
 	info.channel = led->index;
-	ret = ktd202x_brightness_set(led, &info, 1);
+	ret = ktd202x_brightness_set(led, value, &info, 1);
 
 	mutex_unlock(&led->chip->mutex);
 
@@ -261,7 +268,7 @@ static int ktd202x_brightness_mc_set(struct led_classdev *cdev,
 	mutex_lock(&led->chip->mutex);
 
 	led_mc_calc_color_components(mc, value);
-	ret = ktd202x_brightness_set(led, mc->subled_info, mc->num_colors);
+	ret = ktd202x_brightness_set(led, value, mc->subled_info, mc->num_colors);
 
 	mutex_unlock(&led->chip->mutex);
 

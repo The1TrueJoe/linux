@@ -1878,6 +1878,17 @@ static int serial8250_default_handle_irq(struct uart_port *port)
 		return 0;
 
 	iir = serial_port_in(port, UART_IIR);
+
+	/*
+	 * A polled port is serviced from the IIR alone, so a UART that misses
+	 * THRE there would stall: while transmitting, handle it as a THRI
+	 * interrupt.
+	 */
+	if (!port->irq && (iir & UART_IIR_NO_INT) &&
+	    /* lockless hint, rechecked under the lock */
+	    (data_race(up_to_u8250p(port)->ier) & UART_IER_THRI))
+		iir = (iir & ~(UART_IIR_ID | UART_IIR_NO_INT)) | UART_IIR_THRI;
+
 	ret = serial8250_handle_irq(port, iir);
 
 	if (pm_status > 0)

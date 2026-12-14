@@ -21,9 +21,11 @@
 #include <linux/export.h>
 #include <linux/gpio/consumer.h>
 #include <linux/kernel.h>
+#include <linux/leds.h>
 #include <linux/math.h>
 #include <linux/minmax.h>
 #include <linux/module.h>
+#include <linux/of.h>
 #include <linux/platform_data/b53.h>
 #include <linux/phy.h>
 #include <linux/phylink.h>
@@ -664,6 +666,528 @@ static void b53_eee_enable_set(struct dsa_switch *ds, int port, bool enable)
 	b53_write16(dev, B53_EEE_PAGE, B53_EEE_EN_CTRL, reg);
 }
 
+#if IS_ENABLED(CONFIG_B53_LEDS)
+struct b53_led {
+	struct led_classdev cdev;
+	struct b53_device *dev;
+	int port;
+	u8 index;
+};
+
+#define B53_LED_RXTX	(BIT(TRIGGER_NETDEV_RX) | BIT(TRIGGER_NETDEV_TX))
+
+/* What each LED function shows, in netdev trigger terms */
+static const struct {
+	u16 func;
+	unsigned long rules;
+} b53_led_funcs[] = {
+	{ B53_LED_LNK, BIT(TRIGGER_NETDEV_LINK) },
+	{ B53_LED_DPX, BIT(TRIGGER_NETDEV_FULL_DUPLEX) },
+	{ B53_LED_ACT, B53_LED_RXTX },
+	{ B53_LED_LNK_ACT, BIT(TRIGGER_NETDEV_LINK) | B53_LED_RXTX },
+	{ B53_LED_SPD10M, BIT(TRIGGER_NETDEV_LINK_10) },
+	{ B53_LED_SPD100M, BIT(TRIGGER_NETDEV_LINK_100) },
+	{ B53_LED_SPD1G, BIT(TRIGGER_NETDEV_LINK_1000) },
+	{ B53_LED_10M_ACT, BIT(TRIGGER_NETDEV_LINK_10) | B53_LED_RXTX },
+	{ B53_LED_100M_ACT, BIT(TRIGGER_NETDEV_LINK_100) | B53_LED_RXTX },
+	{ B53_LED_10_100M_ACT, BIT(TRIGGER_NETDEV_LINK_10) |
+			       BIT(TRIGGER_NETDEV_LINK_100) | B53_LED_RXTX },
+	{ B53_LED_1G_ACT, BIT(TRIGGER_NETDEV_LINK_1000) | B53_LED_RXTX },
+};
+
+/* Every function a word can hold, and those in b53_led_funcs[] */
+#define B53_LED_FUNCS	(GENMASK(13, 0) | B53_LED_PHYLED3)
+#define B53_LED_KNOWN	(B53_LED_FUNCS & ~(B53_LED_PHYLED3 | B53_LED_PHYLED4 | \
+					   B53_LED_COL | B53_LED_DPX_COL))
+
+static int b53_led_rules_to_func(unsigned long rules)
+{
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(b53_led_funcs); i++)
+		if (b53_led_funcs[i].rules == rules)
+			return b53_led_funcs[i].func;
+
+	return -EOPNOTSUPP;
+}
+
+/* A port shifts out the functions set in its word, highest bit first:
+ * LED n of the port shows the n-th highest set bit.
+ */
+static u16 b53_led_nth_func(u16 word, unsigned int n)
+{
+	while (word) {
+		u16 bit = BIT(__fls(word));
+
+		if (!n--)
+			return bit;
+		word &= ~bit;
+	}
+
+	return 0;
+}
+
+struct b53_led_word {
+	const u16 *funcs;	/* function held on each LED, 0 if none */
+	u16 cur;		/* the port's word now */
+	u8 named;		/* the port's LEDs with a DT node */
+	unsigned int count;	/* functions the word keeps */
+};
+
+/* Fill LEDs @i and on of a word with functions below @above. A held LED
+ * shows its function. Any other keeps its own if the order allows, else
+ * takes one of the port's word that fits, else one the driver knows; an
+ * LED without a DT node may take any. Every LED up to the count gets
+ * one, so the port shifts out as many functions as before.
+ */
+static bool b53_led_fill(const struct b53_led_word *w, unsigned int i,
+			 u32 above, u16 *word)
+{
+	u16 allowed, below = 0, tried = 0;
+	unsigned int j;
+	int s;
+
+	if (i == w->count)
+		return true;
+
+	if (w->funcs[i]) {
+		if (w->funcs[i] >= above ||
+		    !b53_led_fill(w, i + 1, w->funcs[i], word))
+			return false;
+		*word |= w->funcs[i];
+		return true;
+	}
+
+	/* Stay above the next held function */
+	for (j = i + 1; j < w->count; j++) {
+		if (w->funcs[j]) {
+			below = w->funcs[j] | (w->funcs[j] - 1);
+			break;
+		}
+	}
+
+	allowed = w->named & BIT(i) ? B53_LED_KNOWN : B53_LED_FUNCS;
+	for (s = 0; s < 3; s++) {
+		u16 avail = s == 0 ? b53_led_nth_func(w->cur, i) :
+			    s == 1 ? w->cur & allowed : allowed;
+
+		avail &= (above - 1) & ~below & ~tried;
+		while (avail) {
+			u16 bit = BIT(__fls(avail));
+
+			if (b53_led_fill(w, i + 1, bit, word)) {
+				*word |= bit;
+				return true;
+			}
+			tried |= bit;
+			avail &= ~bit;
+		}
+	}
+
+	return false;
+}
+
+/* Whether @word shows each function in @funcs on its LED */
+static bool b53_led_word_shows(u16 word, const u16 *funcs)
+{
+	int i;
+
+	for (i = 0; i < B53_LEDS_PER_PORT; i++)
+		if (funcs[i] && b53_led_nth_func(word, i) != funcs[i])
+			return false;
+
+	return true;
+}
+
+struct b53_led_regs {
+	u16 word[2];
+	u16 map;
+	u16 en;
+	u16 mode[2];
+};
+
+static int b53_led_read_regs(struct b53_device *dev, struct b53_led_regs *r)
+{
+	u8 page = B53_CTRL_PAGE;
+
+	return b53_read16(dev, page, B53_LED_FUNC_CTL(0), &r->word[0]) ?:
+	       b53_read16(dev, page, B53_LED_FUNC_CTL(1), &r->word[1]) ?:
+	       b53_read16(dev, page, B53_LED_FUNC_MAP, &r->map) ?:
+	       b53_read16(dev, page, B53_LED_EN_MAP, &r->en) ?:
+	       b53_read16(dev, page, B53_LED_MODE_MAP(0), &r->mode[0]) ?:
+	       b53_read16(dev, page, B53_LED_MODE_MAP(1), &r->mode[1]);
+}
+
+/* Change @r, the LED registers as read, to show @rules on @led. The port
+ * keeps the number of functions in its word. It takes, in this order:
+ * its own word if that shows the held functions in place already, a word
+ * no other port shows rewritten, the other word if that shows them, a
+ * word only ports without LED nodes show rewritten, so they show the new
+ * functions too; its own word on a tie. A word another port with LED
+ * nodes uses is never rewritten, nor is one another port uses changed to
+ * a different number of functions.
+ */
+static int b53_led_plan(struct b53_led *led, unsigned long rules,
+			struct b53_led_regs *r, u16 *func)
+{
+	struct b53_device *dev = led->dev;
+	u16 funcs[B53_LEDS_PER_PORT];
+	struct b53_led_word w = {
+		.funcs = funcs,
+		.named = dev->ports[led->port].led_mask,
+	};
+	int cur, best = -1, best_rank = 4;
+	bool rewrite = false;
+	u16 word = 0, others;
+	int ret, i, k;
+
+	lockdep_assert_held(&dev->led_mutex);
+
+	ret = b53_led_rules_to_func(rules);
+	if (ret < 0)
+		return ret;
+	*func = ret;
+
+	cur = !!(r->map & BIT(led->port));
+	w.cur = r->word[cur];
+	w.count = hweight16(w.cur);
+	if (w.count > B53_LEDS_PER_PORT)
+		return -EOPNOTSUPP;
+
+	memcpy(funcs, dev->ports[led->port].led_funcs, sizeof(funcs));
+	funcs[led->index] = *func;
+	for (i = w.count; i < B53_LEDS_PER_PORT; i++)
+		if (funcs[i])
+			return -EOPNOTSUPP;
+	if (!b53_led_fill(&w, 0, BIT(16), &word))
+		return -EOPNOTSUPP;
+
+	others = GENMASK(B53_LED_PORTS - 1, 0) & ~BIT(led->port);
+	for (i = 0; i < 2; i++) {
+		bool as_is, spare;
+		u16 users, shown;
+		int rank = 4;
+
+		k = i ? !cur : cur;
+		users = others & (k ? r->map : ~r->map);
+		shown = users & (r->en | dev->led_ports);
+		as_is = r->word[k] == word ||
+			(hweight16(r->word[k]) == w.count &&
+			 b53_led_word_shows(r->word[k], funcs));
+		spare = !(users & dev->led_ports) &&
+		       (!users || hweight16(r->word[k]) == w.count);
+
+		if (as_is && k == cur)
+			rank = 0;
+		else if (spare && !shown)
+			rank = 1;
+		else if (as_is)
+			rank = 2;
+		else if (spare)
+			rank = 3;
+
+		if (rank < best_rank) {
+			best = k;
+			best_rank = rank;
+			rewrite = rank == 1 || rank == 3;
+		}
+	}
+	if (best < 0)
+		return -EOPNOTSUPP;
+
+	if (rewrite)
+		r->word[best] = word;
+	if (best)
+		r->map |= BIT(led->port);
+	else
+		r->map &= ~BIT(led->port);
+	/* The mode is per port, not per LED: auto lets the function drive */
+	r->mode[0] |= BIT(led->port);
+	r->mode[1] |= BIT(led->port);
+	r->en |= BIT(led->port);
+
+	return 0;
+}
+
+static int b53_led_hw_control_is_supported(struct led_classdev *ldev,
+					   unsigned long rules)
+{
+	struct b53_led *led = container_of(ldev, struct b53_led, cdev);
+	struct b53_led_regs r;
+	u16 func;
+	int ret;
+
+	mutex_lock(&led->dev->led_mutex);
+	ret = b53_led_read_regs(led->dev, &r) ?:
+	      b53_led_plan(led, rules, &r, &func);
+	mutex_unlock(&led->dev->led_mutex);
+
+	return ret;
+}
+
+static int b53_led_hw_control_set(struct led_classdev *ldev,
+				  unsigned long rules)
+{
+	struct b53_led *led = container_of(ldev, struct b53_led, cdev);
+	struct b53_device *dev = led->dev;
+	struct b53_led_regs old, new;
+	const struct {
+		u8 reg;
+		u16 *old, *new;
+	} regs[] = {
+		{ B53_LED_FUNC_CTL(0), &old.word[0], &new.word[0] },
+		{ B53_LED_FUNC_CTL(1), &old.word[1], &new.word[1] },
+		{ B53_LED_FUNC_MAP, &old.map, &new.map },
+		{ B53_LED_MODE_MAP(0), &old.mode[0], &new.mode[0] },
+		{ B53_LED_MODE_MAP(1), &old.mode[1], &new.mode[1] },
+		{ B53_LED_EN_MAP, &old.en, &new.en },
+	};
+	int i, ret;
+	u16 func;
+
+	mutex_lock(&dev->led_mutex);
+	ret = b53_led_read_regs(dev, &old);
+	if (ret)
+		goto out;
+
+	new = old;
+	ret = b53_led_plan(led, rules, &new, &func);
+	if (ret) {
+		/* The trigger sets no rules after a failed hw_control_get() */
+		if (rules)
+			dev_warn_ratelimited(dev->dev,
+					     "port %d LED %u: rules %#lx not offloaded\n",
+					     led->port, led->index, rules);
+		goto out;
+	}
+
+	for (i = 0; !ret && i < ARRAY_SIZE(regs); i++) {
+		if (*regs[i].new == *regs[i].old)
+			continue;
+		ret = b53_write16(dev, B53_CTRL_PAGE, regs[i].reg,
+				  *regs[i].new);
+	}
+	if (ret) {
+		/* Put back what was written, the failed one included */
+		while (i--)
+			if (*regs[i].new != *regs[i].old)
+				b53_write16(dev, B53_CTRL_PAGE, regs[i].reg,
+					    *regs[i].old);
+		goto out;
+	}
+
+	dev->ports[led->port].led_funcs[led->index] = func;
+out:
+	mutex_unlock(&dev->led_mutex);
+	return ret;
+}
+
+static int b53_led_hw_control_get(struct led_classdev *ldev,
+				  unsigned long *rules)
+{
+	struct b53_led *led = container_of(ldev, struct b53_led, cdev);
+	struct b53_device *dev = led->dev;
+	struct b53_led_regs r;
+	int i, func, ret;
+
+	mutex_lock(&dev->led_mutex);
+	ret = b53_led_read_regs(dev, &r);
+	if (ret)
+		goto out;
+
+	ret = -EINVAL;
+	if (!(r.en & r.mode[0] & r.mode[1] & BIT(led->port)))
+		goto out;
+
+	ret = -EOPNOTSUPP;
+	func = b53_led_nth_func(r.word[!!(r.map & BIT(led->port))],
+				led->index);
+	for (i = 0; i < ARRAY_SIZE(b53_led_funcs); i++) {
+		if (b53_led_funcs[i].func == func) {
+			*rules = b53_led_funcs[i].rules;
+			/* The trigger takes it over: hold it */
+			dev->ports[led->port].led_funcs[led->index] = func;
+			ret = 0;
+			break;
+		}
+	}
+out:
+	mutex_unlock(&dev->led_mutex);
+	return ret;
+}
+
+static struct device *b53_led_hw_control_get_device(struct led_classdev *ldev)
+{
+	struct b53_led *led = container_of(ldev, struct b53_led, cdev);
+	struct dsa_port *dp = dsa_to_port(led->dev->ds, led->port);
+	struct net_device *user = dp ? READ_ONCE(dp->user) : NULL;
+
+	/* DSA sets dp->user before the netdev is registered and named */
+	if (!user || READ_ONCE(user->reg_state) != NETREG_REGISTERED)
+		return NULL;
+
+	return &user->dev;
+}
+
+static void b53_port_teardown_leds(struct b53_device *dev, int port)
+{
+	struct b53_port *p = &dev->ports[port];
+	int i;
+
+	for (i = 0; i < B53_LEDS_PER_PORT; i++) {
+		if (!p->leds[i])
+			continue;
+		devm_led_classdev_unregister(dev->dev, &p->leds[i]->cdev);
+		devm_kfree(dev->dev, p->leds[i]);
+		p->leds[i] = NULL;
+	}
+
+	mutex_lock(&dev->led_mutex);
+	memset(p->led_funcs, 0, sizeof(p->led_funcs));
+	p->led_mask = 0;
+	dev->led_ports &= ~BIT(port);
+	mutex_unlock(&dev->led_mutex);
+}
+
+/* Claim the words of all LED ports before any LED can be offloaded */
+static int b53_setup_leds(struct b53_device *dev)
+{
+	struct dsa_port *dp;
+	u16 led_ports = 0;
+
+	if (!dev->has_leds)
+		return 0;
+
+	dsa_switch_for_each_user_port(dp, dev->ds) {
+		struct device_node *leds;
+		unsigned long mask = 0;
+		u32 reg;
+
+		/* The LED maps have bits for ports 0 to 5 only */
+		if (!dp->dn || dp->index >= B53_LED_PORTS)
+			continue;
+
+		leds = of_get_child_by_name(dp->dn, "leds");
+		if (!leds)
+			continue;
+
+		for_each_available_child_of_node_scoped(leds, np) {
+			if (of_property_read_u32(np, "reg", &reg) ||
+			    reg >= B53_LEDS_PER_PORT ||
+			    __test_and_set_bit(reg, &mask)) {
+				dev_err(dev->dev, "port %d: invalid LED %pOF\n",
+					dp->index, np);
+				of_node_put(leds);
+				return -EINVAL;
+			}
+		}
+		of_node_put(leds);
+
+		dev->ports[dp->index].led_mask = mask;
+		if (mask)
+			led_ports |= BIT(dp->index);
+	}
+
+	mutex_lock(&dev->led_mutex);
+	dev->led_ports = led_ports;
+	mutex_unlock(&dev->led_mutex);
+
+	return 0;
+}
+
+static int b53_port_setup_leds(struct b53_device *dev, int port)
+{
+	struct dsa_port *dp = dsa_to_port(dev->ds, port);
+	struct b53_port *p = &dev->ports[port];
+	struct led_init_data init_data = { };
+	struct device_node *leds;
+	int ret = 0;
+	u32 reg;
+
+	/* b53_setup_leds() found this port's LEDs */
+	if (!dev->has_leds || !p->led_mask)
+		return 0;
+
+	leds = of_get_child_by_name(dp->dn, "leds");
+	if (!leds)
+		return 0;
+
+	init_data.default_label = ":port";
+	init_data.devname_mandatory = true;
+
+	for_each_available_child_of_node_scoped(leds, np) {
+		struct b53_led *led;
+
+		/* The tree may have changed since b53_setup_leds() */
+		if (of_property_read_u32(np, "reg", &reg) ||
+		    reg >= B53_LEDS_PER_PORT || !(p->led_mask & BIT(reg)) ||
+		    p->leds[reg]) {
+			dev_err(dev->dev, "port %d: invalid LED %pOF\n",
+				port, np);
+			ret = -EINVAL;
+			break;
+		}
+
+		led = devm_kzalloc_obj(dev->dev, *led);
+		if (!led) {
+			ret = -ENOMEM;
+			break;
+		}
+
+		led->dev = dev;
+		led->port = port;
+		led->index = reg;
+		led->cdev.max_brightness = 1;
+		led->cdev.hw_control_trigger = "netdev";
+		led->cdev.hw_control_is_supported =
+					b53_led_hw_control_is_supported;
+		led->cdev.hw_control_set = b53_led_hw_control_set;
+		led->cdev.hw_control_get = b53_led_hw_control_get;
+		led->cdev.hw_control_get_device = b53_led_hw_control_get_device;
+		init_data.fwnode = of_fwnode_handle(np);
+		init_data.devicename = kasprintf(GFP_KERNEL,
+						 "b53-%u.%u:%02d:%u",
+						 dev->ds->dst->index,
+						 dev->ds->index, port, reg);
+		if (!init_data.devicename) {
+			devm_kfree(dev->dev, led);
+			ret = -ENOMEM;
+			break;
+		}
+
+		ret = devm_led_classdev_register_ext(dev->dev, &led->cdev,
+						     &init_data);
+		kfree(init_data.devicename);
+		if (ret) {
+			dev_err(dev->dev, "port %d: failed to register %pOF\n",
+				port, np);
+			devm_kfree(dev->dev, led);
+			break;
+		}
+		p->leds[reg] = led;
+	}
+
+	if (ret)
+		b53_port_teardown_leds(dev, port);
+	of_node_put(leds);
+	return ret;
+}
+#else
+static int b53_setup_leds(struct b53_device *dev)
+{
+	return 0;
+}
+
+static int b53_port_setup_leds(struct b53_device *dev, int port)
+{
+	return 0;
+}
+
+static void b53_port_teardown_leds(struct b53_device *dev, int port)
+{
+}
+#endif
+
 int b53_setup_port(struct dsa_switch *ds, int port)
 {
 	struct b53_device *dev = ds->priv;
@@ -693,9 +1217,17 @@ int b53_setup_port(struct dsa_switch *ds, int port)
 		b53_write8(dev, B53_CTRL_PAGE, B53_PD_MODE_CTRL_25, reg);
 	}
 
+	if (dsa_is_user_port(ds, port))
+		return b53_port_setup_leds(dev, port);
+
 	return 0;
 }
 EXPORT_SYMBOL(b53_setup_port);
+
+static void b53_teardown_port(struct dsa_switch *ds, int port)
+{
+	b53_port_teardown_leds(ds->priv, port);
+}
 
 int b53_enable_port(struct dsa_switch *ds, int port, struct phy_device *phy)
 {
@@ -1426,6 +1958,11 @@ static int b53_setup(struct dsa_switch *ds)
 		dev_err(ds->dev, "failed to reset switch\n");
 		return ret;
 	}
+
+	/* After the reset, which clears dev->ports */
+	ret = b53_setup_leds(dev);
+	if (ret)
+		return ret;
 
 	ret = b53_mirror_init(ds);
 	if (ret)
@@ -2978,6 +3515,7 @@ static const struct dsa_switch_ops b53_switch_ops = {
 	.phy_write		= b53_phy_write16,
 	.phylink_get_caps	= b53_phylink_get_caps,
 	.port_setup		= b53_setup_port,
+	.port_teardown		= b53_teardown_port,
 	.port_enable		= b53_enable_port,
 	.port_disable		= b53_disable_port,
 	.support_eee		= b53_support_eee,
@@ -3039,6 +3577,7 @@ struct b53_chip_data {
 	u8 duplex_reg;
 	u8 jumbo_pm_reg;
 	u8 jumbo_size_reg;
+	bool leds;
 	const struct b53_arl_ops *arl_ops;
 };
 
@@ -3159,6 +3698,7 @@ static const struct b53_chip_data b53_switch_chips[] = {
 	{
 		.chip_id = BCM53125_DEVICE_ID,
 		.dev_name = "BCM53125",
+		.leds = true,
 		.vlans = 4096,
 		.enabled_ports = 0x1ff,
 		.arl_bins = 4,
@@ -3381,6 +3921,7 @@ static int b53_switch_init(struct b53_device *dev)
 			dev->num_arl_bins = chip->arl_bins;
 			dev->num_arl_buckets = chip->arl_buckets;
 			dev->arl_ops = chip->arl_ops;
+			dev->has_leds = chip->leds;
 			break;
 		}
 	}
@@ -3482,6 +4023,7 @@ struct b53_device *b53_switch_alloc(struct device *base,
 	mutex_init(&dev->reg_mutex);
 	mutex_init(&dev->stats_mutex);
 	mutex_init(&dev->arl_mutex);
+	mutex_init(&dev->led_mutex);
 
 	return dev;
 }

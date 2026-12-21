@@ -520,8 +520,8 @@ void e1000_down(struct e1000_adapter *adapter)
 	 */
 	e1000_down_and_stop(adapter);
 
-	adapter->link_speed = 0;
-	adapter->link_duplex = 0;
+	WRITE_ONCE(adapter->link_speed, 0);
+	WRITE_ONCE(adapter->link_duplex, 0);
 
 	e1000_reset(adapter);
 	e1000_clean_all_tx_rings(adapter);
@@ -2449,18 +2449,20 @@ static void e1000_watchdog(struct work_struct *work)
 
 	if (link) {
 		if (!netif_carrier_ok(netdev)) {
+			u16 speed, duplex;
+			u8 timeout_factor;
 			u32 ctrl;
 			/* update snapshot of PHY registers on LSC */
-			e1000_get_speed_and_duplex(hw,
-						   &adapter->link_speed,
-						   &adapter->link_duplex);
+			e1000_get_speed_and_duplex(hw, &speed, &duplex);
+			WRITE_ONCE(adapter->link_speed, speed);
+			WRITE_ONCE(adapter->link_duplex, duplex);
 
 			ctrl = er32(CTRL);
 			pr_info("%s NIC Link is Up %d Mbps %s, "
 				"Flow Control: %s\n",
 				netdev->name,
-				adapter->link_speed,
-				adapter->link_duplex == FULL_DUPLEX ?
+				speed,
+				duplex == FULL_DUPLEX ?
 				"Full Duplex" : "Half Duplex",
 				((ctrl & E1000_CTRL_TFCE) && (ctrl &
 				E1000_CTRL_RFCE)) ? "RX/TX" : ((ctrl &
@@ -2468,15 +2470,16 @@ static void e1000_watchdog(struct work_struct *work)
 				E1000_CTRL_TFCE) ? "TX" : "None")));
 
 			/* adjust timeout factor according to speed/duplex */
-			adapter->tx_timeout_factor = 1;
-			switch (adapter->link_speed) {
+			timeout_factor = 1;
+			switch (speed) {
 			case SPEED_10:
-				adapter->tx_timeout_factor = 16;
+				timeout_factor = 16;
 				break;
 			case SPEED_100:
 				/* maybe add some timeout factor ? */
 				break;
 			}
+			WRITE_ONCE(adapter->tx_timeout_factor, timeout_factor);
 
 			/* enable transmits in the hardware */
 			tctl = er32(TCTL);
@@ -2491,8 +2494,8 @@ static void e1000_watchdog(struct work_struct *work)
 		}
 	} else {
 		if (netif_carrier_ok(netdev)) {
-			adapter->link_speed = 0;
-			adapter->link_duplex = 0;
+			WRITE_ONCE(adapter->link_speed, 0);
+			WRITE_ONCE(adapter->link_duplex, 0);
 			pr_info("%s NIC Link is Down\n",
 				netdev->name);
 			netif_carrier_off(netdev);
@@ -2642,7 +2645,7 @@ static void e1000_set_itr(struct e1000_adapter *adapter)
 		return;
 
 	/* for non-gigabit speeds, just fix the interrupt rate at 4000 */
-	if (unlikely(adapter->link_speed != SPEED_1000)) {
+	if (unlikely(READ_ONCE(adapter->link_speed) != SPEED_1000)) {
 		new_itr = 4000;
 		goto set_itr_now;
 	}
@@ -3052,7 +3055,7 @@ static int e1000_82547_fifo_workaround(struct e1000_adapter *adapter,
 
 	skb_fifo_len = ALIGN(skb_fifo_len, E1000_FIFO_HDR);
 
-	if (adapter->link_duplex != HALF_DUPLEX)
+	if (READ_ONCE(adapter->link_duplex) != HALF_DUPLEX)
 		goto no_fifo_stall_required;
 
 	if (atomic_read(&adapter->tx_fifo_stall))
@@ -3602,15 +3605,20 @@ void e1000_update_stats(struct e1000_adapter *adapter)
 	struct net_device *netdev = adapter->netdev;
 	struct e1000_hw *hw = &adapter->hw;
 	struct pci_dev *pdev = adapter->pdev;
+	u16 link_speed, link_duplex;
 	unsigned long flags;
 	u16 phy_tmp;
 
 #define PHY_IDLE_ERROR_COUNT_MASK 0x00FF
 
+	/* The watchdog updates these while ethtool may be reading stats */
+	link_speed = READ_ONCE(adapter->link_speed);
+	link_duplex = READ_ONCE(adapter->link_duplex);
+
 	/* Prevent stats update while adapter is being reset, or if the pci
 	 * connection is down.
 	 */
-	if (adapter->link_speed == 0)
+	if (link_speed == 0)
 		return;
 	if (pci_channel_offline(pdev))
 		return;
@@ -3715,8 +3723,7 @@ void e1000_update_stats(struct e1000_adapter *adapter)
 	netdev->stats.tx_aborted_errors = adapter->stats.ecol;
 	netdev->stats.tx_window_errors = adapter->stats.latecol;
 	netdev->stats.tx_carrier_errors = adapter->stats.tncrs;
-	if (hw->bad_tx_carr_stats_fd &&
-	    adapter->link_duplex == FULL_DUPLEX) {
+	if (hw->bad_tx_carr_stats_fd && link_duplex == FULL_DUPLEX) {
 		netdev->stats.tx_carrier_errors = 0;
 		adapter->stats.tncrs = 0;
 	}
@@ -3725,8 +3732,8 @@ void e1000_update_stats(struct e1000_adapter *adapter)
 
 	/* Phy Stats */
 	if (hw->media_type == e1000_media_type_copper) {
-		if ((adapter->link_speed == SPEED_1000) &&
-		   (!e1000_read_phy_reg(hw, PHY_1000T_STATUS, &phy_tmp))) {
+		if (link_speed == SPEED_1000 &&
+		    !e1000_read_phy_reg(hw, PHY_1000T_STATUS, &phy_tmp)) {
 			phy_tmp &= PHY_IDLE_ERROR_COUNT_MASK;
 			adapter->phy_stats.idle_errors += phy_tmp;
 		}
@@ -3908,7 +3915,7 @@ static bool e1000_clean_tx_irq(struct e1000_adapter *adapter,
 		adapter->detect_tx_hung = false;
 		if (tx_ring->buffer_info[eop].time_stamp &&
 		    time_after(jiffies, tx_ring->buffer_info[eop].time_stamp +
-			       (adapter->tx_timeout_factor * HZ)) &&
+			       (READ_ONCE(adapter->tx_timeout_factor) * HZ)) &&
 		    !(er32(STATUS) & E1000_STATUS_TXOFF)) {
 
 			/* detected Tx unit hang */

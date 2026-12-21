@@ -121,14 +121,17 @@ static int e1000_get_link_ksettings(struct net_device *netdev,
 	}
 
 	if (er32(STATUS) & E1000_STATUS_LU) {
-		e1000_get_speed_and_duplex(hw, &adapter->link_speed,
-					   &adapter->link_duplex);
-		cmd->base.speed = adapter->link_speed;
+		u16 speed, duplex;
+
+		e1000_get_speed_and_duplex(hw, &speed, &duplex);
+		WRITE_ONCE(adapter->link_speed, speed);
+		WRITE_ONCE(adapter->link_duplex, duplex);
+		cmd->base.speed = speed;
 
 		/* unfortunately FULL_DUPLEX != DUPLEX_FULL
 		 * and HALF_DUPLEX != DUPLEX_HALF
 		 */
-		if (adapter->link_duplex == FULL_DUPLEX)
+		if (duplex == FULL_DUPLEX)
 			cmd->base.duplex = DUPLEX_FULL;
 		else
 			cmd->base.duplex = DUPLEX_HALF;

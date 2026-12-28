@@ -1895,6 +1895,60 @@ void e1000_config_collision_dist(struct e1000_hw *hw)
 }
 
 /**
+ * e1000_8201_resolve - speed and duplex of an RTL8201N link
+ * @hw: Struct containing variables accessed by shared code
+ * @bmcr: returns the PHY control register, with RTL_PHY_CTRL_SPD_100 and
+ *	  RTL_PHY_CTRL_FD set to the resolved link
+ *
+ * With autonegotiation complete, resolve the link from the advertised and
+ * link partner abilities, in the IEEE 802.3 annex 28B priority order. The
+ * speed and duplex bits of the control register can still hold their old
+ * values when the link first comes up. Use the control register as is when
+ * autonegotiation is off or not complete, or nothing is in common.
+ *
+ * Return: E1000_SUCCESS, or the error of a failed PHY read.
+ */
+static s32 e1000_8201_resolve(struct e1000_hw *hw, u16 *bmcr)
+{
+	u16 bmsr, adv, lpa, common;
+	s32 ret_val;
+
+	ret_val = e1000_read_phy_reg(hw, PHY_CTRL, bmcr);
+	if (ret_val)
+		return ret_val;
+	if (!(*bmcr & MII_CR_AUTO_NEG_EN))
+		return E1000_SUCCESS;
+
+	ret_val = e1000_read_phy_reg(hw, PHY_STATUS, &bmsr);
+	if (ret_val)
+		return ret_val;
+	if (!(bmsr & MII_SR_AUTONEG_COMPLETE))
+		return E1000_SUCCESS;
+
+	ret_val = e1000_read_phy_reg(hw, PHY_AUTONEG_ADV, &adv);
+	if (ret_val)
+		return ret_val;
+	ret_val = e1000_read_phy_reg(hw, PHY_LP_ABILITY, &lpa);
+	if (ret_val)
+		return ret_val;
+
+	common = adv & lpa;
+	if (!(common & (NWAY_AR_100TX_FD_CAPS | NWAY_AR_100TX_HD_CAPS |
+			NWAY_AR_10T_FD_CAPS | NWAY_AR_10T_HD_CAPS)))
+		return E1000_SUCCESS;
+
+	*bmcr &= ~(RTL_PHY_CTRL_SPD_100 | RTL_PHY_CTRL_FD);
+	if (common & NWAY_AR_100TX_FD_CAPS)
+		*bmcr |= RTL_PHY_CTRL_SPD_100 | RTL_PHY_CTRL_FD;
+	else if (common & NWAY_AR_100TX_HD_CAPS)
+		*bmcr |= RTL_PHY_CTRL_SPD_100;
+	else if (common & NWAY_AR_10T_FD_CAPS)
+		*bmcr |= RTL_PHY_CTRL_FD;
+
+	return E1000_SUCCESS;
+}
+
+/**
  * e1000_config_mac_to_phy - sync phy and mac settings
  * @hw: Struct containing variables accessed by shared code
  *
@@ -1923,7 +1977,7 @@ static s32 e1000_config_mac_to_phy(struct e1000_hw *hw)
 
 	switch (hw->phy_type) {
 	case e1000_phy_8201:
-		ret_val = e1000_read_phy_reg(hw, PHY_CTRL, &phy_data);
+		ret_val = e1000_8201_resolve(hw, &phy_data);
 		if (ret_val)
 			return ret_val;
 
